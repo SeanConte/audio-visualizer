@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Visualizer 0.4</title>
+<title>Visualizer 0.6</title>
 <style>
   :root {
     --ink: #e2efec;
@@ -319,6 +319,7 @@ register({
   params: {
     layout:  { label: "Layout",  type: "seg", options: ["Mirror", "Bars", "Radial"], value: "Mirror" },
     shading: { label: "Shading", type: "seg", options: ["Vertical", "Horizontal"], value: "Vertical" },
+    caps:    { label: "Peak caps", type: "seg", options: ["On", "Off"], value: "On" },
     bars:    { label: "Bars",    type: "range", min: 8,   max: 96,   step: 4,    value: 40 },
     fall:    { label: "Falloff", type: "range", min: 0.2, max: 3,    step: 0.1,  value: 1 },
     trail:   { label: "Trail",   type: "range", min: 0,   max: 0.95, step: 0.02, value: 0.4 }
@@ -378,16 +379,18 @@ register({
           ctx.stroke();
         }
 
-        // Peak caps: the arcs that cut across the spokes.
-        const ap = (i + 0.5) * half * 2 - Math.PI / 2;
-        ctx.beginPath();
-        ctx.arc(cx, cy, r0 + pk, ap - half * 0.6, ap + half * 0.6);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(cx, cy, r0 + pk, -ap - half * 0.6 - Math.PI, -ap + half * 0.6 - Math.PI);
-        ctx.strokeStyle = "rgba(232,244,242,0.75)";
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+        // Peak caps. Both mirrored arcs live in ONE path, so canvas joins
+        // them with a chord straight across the middle. That chord was an
+        // accident in 0.2 and it's the best thing about this layout.
+        if (p.caps === "On") {
+          const ap = (i + 0.5) * half * 2 - Math.PI / 2;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r0 + pk, ap - half * 0.65, ap + half * 0.65);
+          ctx.arc(cx, cy, r0 + pk, -ap - half * 0.65 - Math.PI, -ap + half * 0.65 - Math.PI);
+          ctx.strokeStyle = "rgba(232,244,242,0.72)";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
         continue;
       }
 
@@ -405,17 +408,21 @@ register({
           g.addColorStop(1, edge);
           ctx.fillStyle = g;
           ctx.fillRect(x, mid - v, bw, v * 2);
-          ctx.fillStyle = "rgba(232,244,242,0.85)";
-          ctx.fillRect(x, mid - pk - 2.5, bw, 1.5);
-          ctx.fillRect(x, mid + pk + 1, bw, 1.5);
+          if (p.caps === "On") {
+            ctx.fillStyle = "rgba(232,244,242,0.85)";
+            ctx.fillRect(x, mid - pk - 2.5, bw, 1.5);
+            ctx.fillRect(x, mid + pk + 1, bw, 1.5);
+          }
         } else {
           const g = ctx.createLinearGradient(0, h, 0, h - v * 2);
           g.addColorStop(0, f.mix(tBar, 78, 42, 0.88));
           g.addColorStop(1, f.mix(Math.min(1, tBar + (p.shading === "Vertical" ? 1 : 0.4)), 88, 64, 0.95));
           ctx.fillStyle = g;
           ctx.fillRect(x, h - v * 2, bw, v * 2);
-          ctx.fillStyle = "rgba(232,244,242,0.85)";
-          ctx.fillRect(x, h - pk * 2 - 2.5, bw, 1.5);
+          if (p.caps === "On") {
+            ctx.fillStyle = "rgba(232,244,242,0.85)";
+            ctx.fillRect(x, h - pk * 2 - 2.5, bw, 1.5);
+          }
         }
       };
 
@@ -440,7 +447,11 @@ register({
   params: {
     speed:    { label: "Speed",      type: "range", min: 0.05, max: 2.5, step: 0.05, value: 0.5 },
     gain:     { label: "Relief",     type: "range", min: 0.2,  max: 3,   step: 0.1,  value: 1.7 },
-    corridor: { label: "Corridor",   type: "range", min: 0,    max: 0.8, step: 0.02, value: 0.18 },
+    river:    { label: "Water",      type: "seg",   options: ["On", "Off"], value: "On" },
+    riverW:   { label: "Bed width",  type: "range", min: 0.04, max: 0.45, step: 0.01, value: 0.20 },
+    level:    { label: "Water level",type: "range", min: 0.05, max: 1.10, step: 0.01, value: 0.62 },
+    waves:    { label: "Waves",      type: "range", min: 0,    max: 2.5, step: 0.05, value: 1 },
+    corridor: { label: "Bank margin",type: "range", min: 0,    max: 0.5, step: 0.02, value: 0.04 },
     horizon:  { label: "Horizon",    type: "range", min: 0.28, max: 0.62,step: 0.01, value: 0.44 },
     depth:    { label: "Draw depth", type: "range", min: 12,   max: 52,  step: 2,    value: 32 },
     cols:     { label: "Columns",    type: "range", min: 12,   max: 56,  step: 2,    value: 32 },
@@ -452,6 +463,7 @@ register({
   init(f) {
     this.rows = [];
     this.offset = 0;
+    this.travel = 0;   // world distance flown; wave field is sampled against it
     this.stars = Array.from({ length: 120 }, () => ({
       x: Math.random(), y: Math.pow(Math.random(), 1.6), r: 0.4 + Math.random() * 0.9,
       a: 0.12 + Math.random() * 0.4
@@ -553,27 +565,171 @@ register({
     ctx.fillStyle = glow;
     ctx.fillRect(0, horizon - 24, w, 27);
 
-    /* --- grid, lit from the planet --- */
+    /* --- geometry --- */
     const project = (xw, hgt, z) => {
       const pz = F / z;
       return [w / 2 + xw * pz, horizon + (camY - hgt) * pz];
     };
 
+    const river = p.river === "On";
+    const rw = river ? p.riverW : 0;   // bed half-width, normalized lateral units
+    const CHANNEL = 0.40;              // depth of the carved bed
+    const waterY = river ? -CHANNEL * (1 - p.level) : -99;
+
     const halfC = this.C / 2;
+    const dOf = c => Math.abs(c - halfC) / halfC;
+
+    // Terrain exists everywhere. The bed is carved through it. Where the
+    // land falls below the water plane, there is water — that is the only
+    // rule, and it's what makes the shoreline irregular for free.
     const heightAt = (i, c) => {
-      const d = Math.abs(c - halfC) / halfC;
-      // Smooth ramp out of the corridor rather than a hard valley wall.
-      const m = clamp((d - p.corridor) / 0.30, 0, 1);
-      return this.rows[i][c] * p.gain * 1.5 * m * m;
+      const d = dOf(c);
+      const m = 0.28 + 0.72 * clamp((d - p.corridor) / 0.34, 0, 1);
+      const relief = this.rows[i][c] * p.gain * 1.5 * m * m;
+      if (!river) return relief;
+      const t = clamp(d / Math.max(rw, 1e-4), 0, 1);
+      return relief - CHANNEL * (1 - t * t);
     };
 
     const dxw = (2 * worldHalf) / this.C;
-    // Light direction, in the surface's (x, up) plane. Low and lateral.
-    const Lx = lit ? (onLeft ? -1 : 1) : 0;
-    const Ly = lit ? 0.42 : 1;
+    const xwOf = c => (c / this.C - 0.5) * 2 * worldHalf;
+    // Light direction. Low, lateral, and slightly ahead of the camera.
+    const Lx = lit ? (onLeft ? -0.90 : 0.90) : 0;
+    const Ly = lit ? 0.40 : 1;
+    const Lz = lit ? -0.18 : 0;
+    const Llen = Math.hypot(Lx, Ly, Lz);
     const zOf = i => zNear + i * rowGap - this.offset;
     const fade = z => Math.max(0, 1 - (z - zNear) / (zFar - zNear));
 
+    this.travel += v;
+
+    /* --- water: level intersects terrain, waves live in world space --- */
+    if (river) {
+      const A = (0.008 + audio.mid * 0.055) * p.waves;
+      const WC = 22;
+
+      const waveAt = (xw, zw) => A * (
+        Math.sin(1.70 * xw + 0.90 * zw) * 0.55 +
+        Math.sin(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
+        Math.sin(2.90 * xw + 2.40 * zw + 0.7) * 0.15
+      );
+      const waveDx = (xw, zw) => A * (
+        1.70 * Math.cos(1.70 * xw + 0.90 * zw) * 0.55 +
+        -1.10 * Math.cos(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
+        2.90 * Math.cos(2.90 * xw + 2.40 * zw + 0.7) * 0.15
+      );
+      const waveDz = (xw, zw) => A * (
+        0.90 * Math.cos(1.70 * xw + 0.90 * zw) * 0.55 +
+        1.60 * Math.cos(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
+        2.40 * Math.cos(2.90 * xw + 2.40 * zw + 0.7) * 0.15
+      );
+
+      // Walk outward from the centreline until the land breaks the surface,
+      // then interpolate the exact crossing. Returns a signed world x.
+      const shore = (i, sign) => {
+        let prevH = heightAt(i, halfC);
+        for (let k = 1; k <= halfC; k++) {
+          const c = halfC + sign * k;
+          const hh = heightAt(i, c);
+          if (hh >= waterY) {
+            const t = clamp((waterY - prevH) / ((hh - prevH) || 1), 0, 1);
+            return xwOf(halfC + sign * (k - 1 + t));
+          }
+          prevH = hh;
+        }
+        return sign * worldHalf;
+      };
+
+      const shoreL = [], shoreR = [], zs = [];
+      for (let i = 0; i < this.R; i++) {
+        const z = zOf(i);
+        zs.push(z);
+        if (z <= 0.35) { shoreL.push(0); shoreR.push(0); continue; }
+        shoreL.push(shore(i, -1));
+        shoreR.push(shore(i, 1));
+      }
+
+      const shade = (xw, z) => {
+        const zw = z + this.travel;
+        const nx = -waveDx(xw, zw), nz = -waveDz(xw, zw);
+        const nl = Math.hypot(nx, 1, nz);
+        const lam = Math.max(0, (nx * Lx + 1 * Ly + nz * Lz) / (nl * Llen));
+        return [lam, Math.pow(lam, 24)];
+      };
+
+      // Surface mesh: one quad strip per pair of rows.
+      for (let i = this.R - 1; i >= 1; i--) {
+        const zF = zs[i], zN = zs[i - 1];
+        if (zN <= 0.4) continue;
+        const aF = fade(zF);
+
+        for (let s = 0; s < WC; s++) {
+          const u0 = s / WC, u1 = (s + 1) / WC;
+          const xF0 = shoreL[i] + (shoreR[i] - shoreL[i]) * u0;
+          const xF1 = shoreL[i] + (shoreR[i] - shoreL[i]) * u1;
+          const xN0 = shoreL[i - 1] + (shoreR[i - 1] - shoreL[i - 1]) * u0;
+          const xN1 = shoreL[i - 1] + (shoreR[i - 1] - shoreL[i - 1]) * u1;
+
+          const yF0 = waterY + waveAt(xF0, zF + this.travel);
+          const yF1 = waterY + waveAt(xF1, zF + this.travel);
+          const yN0 = waterY + waveAt(xN0, zN + this.travel);
+          const yN1 = waterY + waveAt(xN1, zN + this.travel);
+
+          const [lam, spec] = shade((xF0 + xN1) / 2, (zF + zN) / 2);
+
+          const [ax, ay] = project(xF0, yF0, zF);
+          const [bx, by] = project(xF1, yF1, zF);
+          const [cx2, cy2] = project(xN1, yN1, zN);
+          const [dx2, dy2] = project(xN0, yN0, zN);
+
+          const depth = 1 - aF;                      // 0 near camera, 1 at the far edge
+          const t = 0.40 + lam * 0.52;
+          const L = Math.min(94, 5 + depth * 15 + lam * 20 + spec * 46);
+          const col = f.mix(t, 84, L, 0.97);
+
+          ctx.beginPath();
+          ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.lineTo(cx2, cy2); ctx.lineTo(dx2, dy2);
+          ctx.closePath();
+          ctx.fillStyle = col;
+          ctx.fill();
+          ctx.strokeStyle = col;   // hides seams between quads
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+
+      // The far edge: water meeting the head of the valley.
+      const iF = this.R - 1, zF = zs[iF];
+      ctx.beginPath();
+      for (let s = 0; s <= WC; s++) {
+        const u = s / WC;
+        const xw = shoreL[iF] + (shoreR[iF] - shoreL[iF]) * u;
+        const [x, y] = project(xw, waterY + waveAt(xw, zF + this.travel), zF);
+        s ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      }
+      ctx.strokeStyle = f.mix(1, 92, 70, 0.9);
+      ctx.lineWidth = 1.6;
+      ctx.shadowBlur = 14;
+      ctx.shadowColor = f.mix(1, 92, 66, 0.7);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // Shorelines: where the found waterline runs along the banks.
+      for (const side of [shoreL, shoreR]) {
+        ctx.beginPath();
+        let started = false;
+        for (let i = this.R - 1; i >= 0; i--) {
+          if (zs[i] <= 0.4) continue;
+          const [x, y] = project(side[i], waterY + waveAt(side[i], zs[i] + this.travel), zs[i]);
+          started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
+        }
+        ctx.strokeStyle = f.mix(0.9, 88, 68, 0.42);
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    }
+
+    /* --- grid, lit from the planet, stopping at the waterline --- */
     const BUCKETS = 8;
 
     for (let i = this.R - 1; i >= 0; i--) {
@@ -584,23 +740,24 @@ register({
       const xs = new Float64Array(this.C + 1);
       const ys = new Float64Array(this.C + 1);
       const lam = new Float64Array(this.C + 1);
+      const wet = new Uint8Array(this.C + 1);
 
       for (let c = 0; c <= this.C; c++) {
         const hgt = heightAt(i, c);
-        const xw = (c / this.C - 0.5) * 2 * worldHalf;
-        const [x, y] = project(xw, hgt, z);
+        wet[c] = river && hgt < waterY ? 1 : 0;
+        const [x, y] = project(xwOf(c), hgt, z);
         xs[c] = x; ys[c] = y;
 
         const hL = heightAt(i, Math.max(0, c - 1));
         const hR = heightAt(i, Math.min(this.C, c + 1));
         const dh = (hR - hL) / (2 * dxw);
-        // Normal ∝ (-dh, 1); dot with L, normalized.
-        lam[c] = clamp((-dh * Lx + Ly) / Math.sqrt(dh * dh + 1), 0, 1);
+        // Normal ∝ (-dh, 1) in the lateral/up plane; dot with L, normalized.
+        lam[c] = clamp((-dh * Lx + Ly) / (Math.sqrt(dh * dh + 1) * Llen), 0, 1);
       }
 
-      // Batch segments by lighting bucket: one stroke per bucket per row.
       const paths = Array.from({ length: BUCKETS }, () => new Path2D());
       for (let c = 0; c < this.C; c++) {
+        if (wet[c] && wet[c + 1]) continue;
         const b = clamp(Math.floor(((lam[c] + lam[c + 1]) / 2) * BUCKETS), 0, BUCKETS - 1);
         paths[b].moveTo(xs[c], ys[c]);
         paths[b].lineTo(xs[c + 1], ys[c + 1]);
@@ -616,13 +773,14 @@ register({
 
     // Longitude lines: quiet, but they carry the vanishing point.
     for (let c = 0; c <= this.C; c++) {
-      const xw = (c / this.C - 0.5) * 2 * worldHalf;
       ctx.beginPath();
       let started = false;
       for (let i = this.R - 1; i >= 0; i--) {
         const z = zOf(i);
         if (z <= 0.35) continue;
-        const [x, y] = project(xw, heightAt(i, c), z);
+        const hgt = heightAt(i, c);
+        if (river && hgt < waterY) { started = false; continue; }   // submerged: break the run
+        const [x, y] = project(xwOf(c), hgt, z);
         started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
       }
       ctx.strokeStyle = f.mix(0.30, 74, 38, 0.16);
