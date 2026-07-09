@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Visualizer 0.2</title>
+<style>
+  :root {
+    --ink: #e2efec;
+    --dim: #5c7d80;
+    --line: rgba(120,180,175,0.20);
+    --ground: #05070a;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body { height: 100%; background: var(--ground); overflow: hidden; }
+
+  #stage { display: block; width: 100vw; height: 100vh; }
+
+  .panel {
+    position: fixed;
+    font: 11px/1.5 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    user-select: none;
+    transition: opacity 240ms ease;
+  }
+
+  .panel.hidden { opacity: 0; pointer-events: none; }
+
+  /* ---- bottom bar ---- */
+  #bar {
+    left: 0; right: 0; bottom: 0;
+    padding: 14px 18px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    text-transform: uppercase;
+    background: linear-gradient(to top, rgba(5,7,10,0.92), rgba(5,7,10,0));
+  }
+
+  button {
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--dim);
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+  }
+
+  button:hover, button:focus-visible {
+    color: var(--ink);
+    border-color: rgba(160,220,215,0.5);
+    outline: none;
+  }
+
+  button[aria-pressed="true"] {
+    color: var(--ground);
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+
+  #modules { display: flex; gap: 6px; flex-wrap: wrap; }
+  .hint { color: rgba(92,125,128,0.55); text-transform: none; letter-spacing: 0.04em; }
+  #status { margin-left: auto; }
+  #status.live { color: #46e8c8; }
+  #status.error { color: #ff4d9d; }
+
+  /* ---- settings drawer ---- */
+  #settings {
+    top: 0; right: 0; bottom: 0;
+    width: 288px;
+    padding: 22px 20px 90px;
+    overflow-y: auto;
+    background: rgba(5,7,10,0.86);
+    backdrop-filter: blur(14px);
+    border-left: 1px solid var(--line);
+  }
+
+  #settings h2 {
+    font-size: 10px;
+    font-weight: 400;
+    text-transform: uppercase;
+    letter-spacing: 0.18em;
+    color: rgba(92,125,128,0.7);
+    margin: 26px 0 12px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--line);
+  }
+  #settings h2:first-child { margin-top: 0; }
+
+  .field { margin-bottom: 15px; }
+
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 7px;
+    text-transform: none;
+  }
+
+  .field .val { color: var(--ink); }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 2px;
+    background: var(--line);
+    cursor: pointer;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 11px; height: 11px;
+    border-radius: 50%;
+    background: var(--ink);
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 11px; height: 11px; border: none; border-radius: 50%; background: var(--ink);
+  }
+
+  .seg { display: flex; gap: 4px; }
+  .seg button { flex: 1; padding: 5px 4px; font-size: 10px; }
+
+  .toggle {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+    text-transform: none;
+  }
+
+  .toggle input { accent-color: #46e8c8; width: 14px; height: 14px; cursor: pointer; }
+
+  .empty { color: rgba(92,125,128,0.45); text-transform: none; letter-spacing: 0.03em; }
+
+  @media (prefers-reduced-motion: reduce) { .panel { transition: none; } }
+  @media (max-width: 640px) {
+    #settings { width: 100%; }
+    .hint { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<canvas id="stage"></canvas>
+
+<div id="bar" class="panel">
+  <button id="connect" type="button">Connect audio</button>
+  <div id="modules"></div>
+  <button id="gear" type="button">Settings</button>
+  <span class="hint">1&ndash;5 modules &middot; S settings &middot; H chrome &middot; F fullscreen</span>
+  <span id="status">No audio source</span>
+</div>
+
+<div id="settings" class="panel hidden">
+  <h2>Color</h2>
+  <div id="color-fields"></div>
+
+  <h2>Sequence</h2>
+  <div id="director-fields"></div>
+
+  <h2 id="module-heading">Module</h2>
+  <div id="module-fields"></div>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   AUDIO SERVICE
+   Quarantined. Swap the innards for a WASAPI loopback feed in
+   the Windows host; `read()`'s shape is the fixed contract.
+   ============================================================ */
+
+const Audio = (() => {
+  const FFT = 2048, BINS = FFT / 2;
+  let ctx = null, analyser = null, stream = null;
+
+  const freq = new Uint8Array(BINS);
+  const wave = new Uint8Array(BINS);
+  const bands = { bass: 0, mid: 0, treble: 0, energy: 0 };
+  const silent = { freq, wave, bins: BINS, bass: 0, mid: 0, treble: 0, energy: 0, live: false };
+
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function bandAvg(lo, hi) {
+    let s = 0;
+    for (let i = lo; i < hi; i++) s += freq[i];
+    return s / ((hi - lo) * 255);
+  }
+
+  async function connect() {
+    let media;
+    try {
+      media = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      if (!media.getAudioTracks().length) {
+        media.getTracks().forEach(t => t.stop());
+        throw new Error("no audio track");
+      }
+    } catch (e) {
+      media = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+    }
+
+    media.getVideoTracks().forEach(t => t.stop());
+
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = FFT;
+    analyser.smoothingTimeConstant = 0.72;
+    analyser.minDecibels = -95;
+    analyser.maxDecibels = -18;
+
+    ctx.createMediaStreamSource(media).connect(analyser);
+    stream = media;
+    media.getAudioTracks()[0].addEventListener("ended", () => { disconnect(); Host.onAudioEnded(); });
+  }
+
+  function disconnect() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (ctx) ctx.close();
+    ctx = analyser = stream = null;
+    freq.fill(0); wave.fill(128);
+    bands.bass = bands.mid = bands.treble = bands.energy = 0;
+  }
+
+  function read() {
+    if (!analyser) return silent;
+    analyser.getByteFrequencyData(freq);
+    analyser.getByteTimeDomainData(wave);
+    bands.bass   = lerp(bands.bass,   bandAvg(1, 12),    0.30);
+    bands.mid    = lerp(bands.mid,    bandAvg(12, 110),  0.22);
+    bands.treble = lerp(bands.treble, bandAvg(110, 420), 0.18);
+    bands.energy = lerp(bands.energy, bandAvg(1, 420),   0.20);
+    return { freq, wave, bins: BINS, ...bands, live: true };
+  }
+
+  return { connect, disconnect, read, get live() { return !!analyser; } };
+})();
+
+
+/* ============================================================
+   CONTENT CONTRACT
+
+   A module declares:  id, name, wantsAudio, params?
+   and implements:     init(f) resize(f) render(f) teardown()
+
+   It renders into `f.ctx` — its own persistent layer, never the
+   screen. It derives all color from `f.palette`. It knows nothing
+   about other modules, transitions, or the window.
+
+   f = { ctx, layer, w, h, t, dt, audio, palette, p, hsl(), ground() }
+   ============================================================ */
+
+const Modules = [];
+const register = m => Modules.push(m);
+
+
+/* ---------- scope-tunnel ---------- */
+register({
+  id: "scope-tunnel",
+  name: "Tunnel",
+  wantsAudio: true,
+  params: {
+    speed:  { label: "Speed",     type: "range", min: 0,   max: 2.5, step: 0.05, value: 1 },
+    zoom:   { label: "Zoom",      type: "range", min: 0,   max: 2,   step: 0.05, value: 1 },
+    thrust: { label: "Bass push", type: "range", min: 0,   max: 2,   step: 0.05, value: 1 },
+    trail:  { label: "Trail",     type: "range", min: 0.2, max: 1,   step: 0.02, value: 0.72 }
+  },
+
+  init(f) {
+    this.scratch = document.createElement("canvas");
+    this.sctx = this.scratch.getContext("2d");
+    this.spin = 0;
+    this.resize(f);
+  },
+
+  resize(f) {
+    this.scratch.width = f.layer.width;
+    this.scratch.height = f.layer.height;
+  },
+
+  render(f) {
+    const { ctx, w, h, audio, p } = f;
+    const cx = w / 2, cy = h / 2;
+
+    // Feedback: snapshot the layer, redraw it zoomed and rotated.
+    this.sctx.setTransform(1, 0, 0, 1, 0, 0);
+    this.sctx.clearRect(0, 0, this.scratch.width, this.scratch.height);
+    this.sctx.drawImage(f.layer, 0, 0);
+
+    const zoom = 1 + (0.010 + audio.bass * 0.026 * p.thrust) * p.zoom;
+    this.spin += (0.0012 + audio.treble * 0.0055) * p.speed * (f.dt / 16.67);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "copy";
+    ctx.translate(cx, cy);
+    ctx.rotate(this.spin * 0.06 * p.speed);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-cx, -cy);
+    ctx.drawImage(this.scratch, 0, 0, w, h);
+    ctx.restore();
+
+    // Wash back toward ground so the feedback can't bloom to white.
+    ctx.fillStyle = f.ground(0.14 * (1.05 - p.trail));
+    ctx.fillRect(0, 0, w, h);
+
+    // Radial waveform.
+    const base = Math.min(w, h) * (0.17 + audio.bass * 0.10 * p.thrust);
+    const swing = Math.min(w, h) * 0.15;
+    const N = 360;
+
+    ctx.beginPath();
+    for (let i = 0; i <= N; i++) {
+      const q = i / N;
+      const s = (audio.wave[Math.floor(q * (audio.bins - 1))] - 128) / 128;
+      const r = base + s * swing;
+      const a = q * Math.PI * 2 + this.spin;
+      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.closePath();
+
+    const heat = audio.energy;
+    ctx.strokeStyle = f.hsl(heat * 60, 82, 62 + heat * 12, 0.88);
+    ctx.lineWidth = 1.4 + heat * 2.8;
+    ctx.shadowBlur = 12 + heat * 28;
+    ctx.shadowColor = f.hsl(heat * 60, 90, 60, 0.6);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  },
+
+  teardown() { this.scratch = this.sctx = null; }
+});
+
+
+/* ---------- spectrum ---------- */
+register({
+  id: "spectrum",
+  name: "Spectrum",
+  wantsAudio: true,
+  params: {
+    layout: { label: "Layout", type: "seg", options: ["Mirror", "Bars", "Radial"], value: "Mirror" },
+    bars:   { label: "Bars",   type: "range", min: 16, max: 128, step: 8,   value: 64 },
+    fall:   { label: "Falloff",type: "range", min: 0.2, max: 3,  step: 0.1, value: 1 },
+    trail:  { label: "Trail",  type: "range", min: 0,  max: 0.95,step: 0.02,value: 0.4 }
+  },
+
+  init() { this.vals = new Float32Array(128); this.peaks = new Float32Array(128); },
+  resize() {},
+
+  render(f) {
+    const { ctx, w, h, audio, p } = f;
+    const n = Math.round(p.bars);
+
+    ctx.fillStyle = f.ground(1 - p.trail * 0.82);
+    ctx.fillRect(0, 0, w, h);
+
+    const decay = 0.0016 * f.dt * p.fall;
+
+    for (let i = 0; i < n; i++) {
+      const lo = Math.floor(Math.pow(i / n, 2.1) * (audio.bins - 1));
+      const hi = Math.max(lo + 1, Math.floor(Math.pow((i + 1) / n, 2.1) * (audio.bins - 1)));
+      let peak = 0;
+      for (let j = lo; j < hi; j++) peak = Math.max(peak, audio.freq[j]);
+
+      const unit = peak / 255;
+      const span = p.layout === "Radial" ? Math.min(w, h) * 0.30 : h * 0.44;
+      const target = unit * span;
+
+      this.vals[i] = Math.max(target, this.vals[i] - decay * span * 2);
+      this.peaks[i] = Math.max(this.vals[i], this.peaks[i] - decay * span * 0.8);
+
+      const v = this.vals[i];
+      const heat = v / span;
+      const hueOff = (i / n) * 70;
+
+      if (p.layout === "Radial") {
+        const cx = w / 2, cy = h / 2;
+        const r0 = Math.min(w, h) * 0.13;
+        const half = Math.PI / n;
+        for (const dir of [1, -1]) {
+          const a = dir * (i + 0.5) * (Math.PI / n) - Math.PI / 2;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+          ctx.lineTo(cx + Math.cos(a) * (r0 + v), cy + Math.sin(a) * (r0 + v));
+          ctx.strokeStyle = f.hsl(hueOff + heat * 40, 80, 45 + heat * 30, 0.9);
+          ctx.lineWidth = Math.max(1.5, (r0 * half * 1.5));
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        const ap = (i + 0.5) * (Math.PI / n) - Math.PI / 2;
+        ctx.arc(cx, cy, r0 + this.peaks[i], ap - half * 0.5, ap + half * 0.5);
+        ctx.arc(cx, cy, r0 + this.peaks[i], -ap - half * 0.5 - Math.PI, -ap + half * 0.5 - Math.PI);
+        ctx.strokeStyle = f.hsl(0, 20, 92, 0.75);
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        continue;
+      }
+
+      const gap = 3;
+      const bw = (w - gap * (n - 1)) / n;
+      const x = i * (bw + gap);
+
+      if (p.layout === "Mirror") {
+        const mid = h / 2;
+        const g = ctx.createLinearGradient(0, mid - v, 0, mid + v);
+        g.addColorStop(0, f.hsl(hueOff + 40, 85, 60, 0.30 + heat * 0.6));
+        g.addColorStop(0.5, f.hsl(hueOff, 78, 52, 0.55 + heat * 0.42));
+        g.addColorStop(1, f.hsl(hueOff + 40, 85, 60, 0.30 + heat * 0.6));
+        ctx.fillStyle = g;
+        ctx.fillRect(x, mid - v, bw, v * 2);
+        ctx.fillStyle = f.hsl(0, 15, 92, 0.85);
+        ctx.fillRect(x, mid - this.peaks[i] - 2.5, bw, 1.5);
+        ctx.fillRect(x, mid + this.peaks[i] + 1, bw, 1.5);
+      } else {
+        const g = ctx.createLinearGradient(0, h, 0, h - v * 2);
+        g.addColorStop(0, f.hsl(hueOff, 78, 44, 0.85));
+        g.addColorStop(1, f.hsl(hueOff + 45, 88, 64, 0.95));
+        ctx.fillStyle = g;
+        ctx.fillRect(x, h - v * 2, bw, v * 2);
+        ctx.fillStyle = f.hsl(0, 15, 92, 0.85);
+        ctx.fillRect(x, h - this.peaks[i] * 2 - 2.5, bw, 1.5);
+      }
+    }
+  },
+
+  teardown() { this.vals = this.peaks = null; }
+});
+
+
+/* ---------- strata: scrolling spectrogram ---------- */
+register({
+  id: "strata",
+  name: "Strata",
+  wantsAudio: true,
+  params: {
+    scroll: { label: "Scroll",    type: "range", min: 0.5, max: 6, step: 0.5, value: 2 },
+    gain:   { label: "Gain",      type: "range", min: 0.5, max: 3, step: 0.1, value: 1.3 },
+    dir:    { label: "Direction", type: "seg", options: ["Down", "Up", "Center"], value: "Center" }
+  },
+
+  init(f) {
+    this.scratch = document.createElement("canvas");
+    this.sctx = this.scratch.getContext("2d");
+    this.acc = 0;
+    this.resize(f);
+  },
+
+  resize(f) {
+    this.scratch.width = f.layer.width;
+    this.scratch.height = f.layer.height;
+  },
+
+  render(f) {
+    const { ctx, w, h, audio, p } = f;
+    this.acc += p.scroll * (f.dt / 16.67);
+    const step = Math.floor(this.acc);
+    if (step < 1) return;
+    this.acc -= step;
+
+    this.sctx.setTransform(1, 0, 0, 1, 0, 0);
+    this.sctx.clearRect(0, 0, this.scratch.width, this.scratch.height);
+    this.sctx.drawImage(f.layer, 0, 0);
+
+    const drawRow = (y, dy) => {
+      ctx.save();
+      ctx.globalCompositeOperation = "copy";
+      ctx.drawImage(this.scratch, 0, dy);
+      ctx.restore();
+      const N = 256;
+      for (let i = 0; i < N; i++) {
+        const bin = Math.floor(Math.pow(i / N, 1.9) * (audio.bins - 1));
+        const v = Math.min(1, (audio.freq[bin] / 255) * p.gain);
+        if (v < 0.02) continue;
+        ctx.fillStyle = f.hsl(v * 90, 85, 12 + v * 58, Math.min(1, 0.15 + v));
+        ctx.fillRect((i / N) * w, y, w / N + 1, step + 1);
+      }
+    };
+
+    if (p.dir === "Down") { drawRow(0, step); }
+    else if (p.dir === "Up") { drawRow(h - step, -step); }
+    else {
+      // Center: mirror outward from the middle line.
+      ctx.save();
+      ctx.globalCompositeOperation = "copy";
+      ctx.drawImage(this.scratch, 0, 0, w, h / 2, 0, -step, w, h / 2);
+      ctx.drawImage(this.scratch, 0, h / 2, w, h / 2, 0, h / 2 + step, w, h / 2);
+      ctx.restore();
+      const N = 256;
+      for (let i = 0; i < N; i++) {
+        const bin = Math.floor(Math.pow(i / N, 1.9) * (audio.bins - 1));
+        const v = Math.min(1, (audio.freq[bin] / 255) * p.gain);
+        if (v < 0.02) continue;
+        ctx.fillStyle = f.hsl(v * 90, 85, 12 + v * 58, Math.min(1, 0.15 + v));
+        ctx.fillRect((i / N) * w, h / 2 - step - 1, w / N + 1, step + 1);
+        ctx.fillRect((i / N) * w, h / 2, w / N + 1, step + 1);
+      }
+    }
+  },
+
+  teardown() { this.scratch = this.sctx = null; }
+});
+
+
+/* ---------- vectorscope: waveform against a delayed copy ---------- */
+register({
+  id: "vectorscope",
+  name: "Vectorscope",
+  wantsAudio: true,
+  params: {
+    delay: { label: "Phase delay", type: "range", min: 1,  max: 220, step: 1,    value: 46 },
+    gain:  { label: "Gain",        type: "range", min: 0.4, max: 3,  step: 0.1,  value: 1.2 },
+    trail: { label: "Trail",       type: "range", min: 0.5, max: 0.99, step: 0.01, value: 0.92 },
+    glow:  { label: "Glow",        type: "range", min: 0,  max: 30,  step: 1,    value: 14 }
+  },
+
+  init() {},
+  resize() {},
+
+  render(f) {
+    const { ctx, w, h, audio, p } = f;
+    ctx.fillStyle = f.ground(1 - p.trail);
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w / 2, cy = h / 2;
+    const r = Math.min(w, h) * 0.40 * p.gain;
+    const d = Math.round(p.delay);
+    const N = audio.bins - d - 1;
+
+    ctx.beginPath();
+    for (let i = 0; i < N; i += 2) {
+      const a = (audio.wave[i] - 128) / 128;
+      const b = (audio.wave[i + d] - 128) / 128;
+      const x = cx + a * r, y = cy + b * r;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+
+    const heat = audio.energy;
+    ctx.strokeStyle = f.hsl(heat * 55, 85, 58 + heat * 14, 0.72);
+    ctx.lineWidth = 1 + heat * 1.8;
+    ctx.shadowBlur = p.glow * (0.4 + heat);
+    ctx.shadowColor = f.hsl(heat * 55, 90, 58, 0.55);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  },
+
+  teardown() {}
+});
+
+
+/* ---------- drift: no audio ---------- */
+register({
+  id: "drift",
+  name: "Drift",
+  wantsAudio: false,
+  params: {
+    speed:   { label: "Speed",      type: "range", min: 0.1, max: 3,  step: 0.1,  value: 1 },
+    layers:  { label: "Layers",     type: "range", min: 1,   max: 7,  step: 1,    value: 4 },
+    complex: { label: "Complexity", type: "range", min: 1,   max: 8,  step: 0.5,  value: 3.5 },
+    trail:   { label: "Trail",      type: "range", min: 0.9, max: 0.998, step: 0.002, value: 0.972 },
+    breathe: { label: "Breathe",    type: "range", min: 0,   max: 1,  step: 0.05, value: 0.5 }
+  },
+
+  init() {
+    this.seed = Math.random() * 1000;
+    this.phase = 0;
+  },
+  resize() {},
+
+  render(f) {
+    const { ctx, w, h, p } = f;
+    this.phase += f.dt * 0.00007 * p.speed;
+
+    ctx.fillStyle = f.ground(1 - p.trail);
+    ctx.fillRect(0, 0, w, h);
+
+    const s = this.phase + this.seed;
+    const layers = Math.round(p.layers);
+    const baseR = Math.min(w, h) * 0.30;
+
+    // Slow breathing pulse — the thing that keeps it from feeling static.
+    const pulse = 1 + Math.sin(s * 2.1) * 0.14 * p.breathe;
+
+    for (let L = 0; L < layers; L++) {
+      const off = L / layers;
+      const ls = s * (1 + off * 0.45) + off * 6.28;
+      const r = baseR * pulse * (1 - off * 0.16);
+      const k1 = 2 + off * p.complex;
+      const k2 = 3 + (1 - off) * p.complex * 1.3;
+
+      ctx.beginPath();
+      const STEPS = 420;
+      for (let i = 0; i <= STEPS; i++) {
+        const q = i / STEPS, a = q * Math.PI * 2;
+        const wob =
+          Math.sin(a * k1 + ls * 3.1) * 0.17 +
+          Math.sin(a * k2 - ls * 2.3) * 0.10 +
+          Math.sin(a * (k1 + k2) + ls * 1.1) * 0.05;
+        const rr = r * (1 + wob);
+        const x = w / 2 + Math.cos(a + ls * 0.6) * rr;
+        const y = h / 2 + Math.sin(a + ls * 0.8) * rr * 0.74;
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = f.hsl(off * 55, 70, 40 + off * 26, 0.12 + off * 0.06);
+      ctx.lineWidth = 1;
+      ctx.shadowBlur = 8;
+      ctx.shadowColor = f.hsl(off * 55, 80, 50, 0.25);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+  },
+
+  teardown() {}
+});
+
+
+/* ============================================================
+   PALETTE — a host-owned primitive.
+   "Auto drift" / "manual" / "audio-reactive" are policies over
+   one value. Modules only ever read f.palette + f.hsl().
+   ============================================================ */
+
+const Palette = {
+  hue: 168,
+  spread: 60,
+  sat: 1,
+  mode: "Drift",       // Drift | Manual | Audio
+  driftRate: 1,
+  _audioHue: 168,
+
+  tick(dt, audio) {
+    if (this.mode === "Drift") {
+      this.hue = (this.hue + dt * 0.0026 * this.driftRate) % 360;
+    } else if (this.mode === "Audio") {
+      const target = (this._base + audio.treble * 120 + audio.bass * 40) % 360;
+      this._audioHue += ((target - this._audioHue + 540) % 360 - 180) * 0.03;
+      this.hue = (this._audioHue + 360) % 360;
+    }
+  },
+
+  _base: 168,
+
+  css(offset, s, l, a = 1) {
+    const hue = (this.hue + offset * (this.spread / 60) + 360) % 360;
+    return `hsla(${hue.toFixed(1)},${(s * this.sat).toFixed(0)}%,${l}%,${a})`;
+  },
+
+  ground(a = 1) {
+    return `hsla(${this.hue.toFixed(1)},32%,3.2%,${a})`;
+  }
+};
+
+
+/* ============================================================
+   DIRECTOR — decides what's active and when.
+   Not a module. Modules never learn transitions exist.
+   ============================================================ */
+
+const Director = {
+  auto: false,
+  dwell: 30,          // seconds on a module
+  fade: 1.6,          // seconds of crossfade
+  _elapsed: 0,
+
+  tick(dt, host) {
+    if (!this.auto || host.transitioning) return;
+    this._elapsed += dt / 1000;
+    if (this._elapsed >= this.dwell) {
+      this._elapsed = 0;
+      const pool = Modules.filter(m => m.id !== host.activeId);
+      host.activate(pool[Math.floor(Math.random() * pool.length)].id);
+    }
+  },
+
+  reset() { this._elapsed = 0; }
+};
+
+
+/* ============================================================
+   HOST — owns the surface, the loop, and the compositor.
+   Knows nothing about what any module draws.
+   ============================================================ */
+
+const Host = (() => {
+  const canvas = document.getElementById("stage");
+  const screen = canvas.getContext("2d", { alpha: false });
+  const statusEl = document.getElementById("status");
+  const barEl = document.getElementById("bar");
+  const panelEl = document.getElementById("settings");
+  const connectBtn = document.getElementById("connect");
+  const gearBtn = document.getElementById("gear");
+  const modulesEl = document.getElementById("modules");
+  const moduleFields = document.getElementById("module-fields");
+  const moduleHeading = document.getElementById("module-heading");
+
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const layers = new Map();   // module.id -> { canvas, ctx, frame }
+  let current = null, outgoing = null;
+  let fadeT = 0, fadeDur = 0;
+  let dpr = 1, W = 0, H = 0, last = performance.now();
+
+  const state = { activeId: null, get transitioning() { return !!outgoing; } };
+
+  /* ---- layer management ---- */
+
+  function makeFrame(mod, layerCanvas, ctx) {
+    const p = {};
+    if (mod.params) for (const k in mod.params) p[k] = mod.params[k].value;
+    return {
+      ctx, layer: layerCanvas, w: W, h: H, t: 0, dt: 16.67,
+      audio: null, palette: Palette, p,
+      hsl: (o, s, l, a) => Palette.css(o, s, l, a),
+      ground: a => Palette.ground(a)
+    };
+  }
+
+  function layerFor(mod) {
+    let L = layers.get(mod.id);
+    if (!L) {
+      const c = document.createElement("canvas");
+      const cx = c.getContext("2d");
+      L = { canvas: c, ctx: cx, frame: null, mod };
+      layers.set(mod.id, L);
+      sizeLayer(L);
+      L.frame = makeFrame(mod, c, cx);
+      mod.init(L.frame);
+      clearLayer(L);
+    }
+    return L;
+  }
+
+  function sizeLayer(L) {
+    L.canvas.width = Math.round(W * dpr);
+    L.canvas.height = Math.round(H * dpr);
+    L.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (L.frame) { L.frame.w = W; L.frame.h = H; }
+  }
+
+  function clearLayer(L) {
+    L.ctx.save();
+    L.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    L.ctx.clearRect(0, 0, L.canvas.width, L.canvas.height);
+    L.ctx.restore();
+    L.ctx.fillStyle = Palette.ground(1);
+    L.ctx.fillRect(0, 0, W, H);
+  }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    screen.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (const L of layers.values()) {
+      sizeLayer(L);
+      clearLayer(L);
+      L.mod.resize(L.frame);
+    }
+  }
+
+  /* ---- activation + crossfade ---- */
+
+  function activate(id, instant) {
+    const mod = Modules.find(m => m.id === id);
+    if (!mod || (current && current.mod.id === id)) return;
+
+    const next = layerFor(mod);
+    next.mod.resize(next.frame);
+
+    if (current && !instant && !reduced) {
+      outgoing = current;
+      fadeDur = Director.fade * 1000;
+      fadeT = 0;
+    } else {
+      outgoing = null;
+    }
+
+    current = next;
+    state.activeId = id;
+    Director.reset();
+
+    [...modulesEl.children].forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === id)));
+    buildModuleFields(mod);
+    refreshStatus();
+  }
+
+  function refreshStatus() {
+    if (!current) return;
+    if (!current.mod.wantsAudio) setStatus("Ambient", "");
+    else if (Audio.live) setStatus("Live", "live");
+    else setStatus("Needs audio source", "");
+  }
+
+  function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ""; }
+
+  /* ---- loop ---- */
+
+  function step(L, now, dt, audio) {
+    L.frame.t = now;
+    L.frame.dt = dt;
+    L.frame.audio = audio;
+    L.mod.render(L.frame);
+  }
+
+  function loop(now) {
+    const dt = reduced ? 16.67 : Math.min(now - last, 50);
+    last = now;
+
+    const audio = Audio.read();
+    Palette.tick(dt, audio);
+    Director.tick(dt, state);
+
+    if (current) step(current, now, dt, audio);
+    if (outgoing) step(outgoing, now, dt, audio);
+
+    // Compositor.
+    screen.save();
+    screen.setTransform(1, 0, 0, 1, 0, 0);
+    screen.fillStyle = Palette.ground(1);
+    screen.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (outgoing) {
+      fadeT += dt;
+      const k = Math.min(1, fadeT / fadeDur);
+      const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;  // ease in-out
+      screen.globalAlpha = 1 - e;
+      screen.drawImage(outgoing.canvas, 0, 0);
+      screen.globalAlpha = e;
+      screen.drawImage(current.canvas, 0, 0);
+      screen.globalAlpha = 1;
+      if (k >= 1) outgoing = null;
+    } else if (current) {
+      screen.drawImage(current.canvas, 0, 0);
+    }
+    screen.restore();
+
+    requestAnimationFrame(loop);
+  }
+
+  /* ---- settings UI, generated from declarations ---- */
+
+  function fieldRange(label, obj, key, min, max, stepv, fmt, onchange) {
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const lab = document.createElement("label");
+    const name = document.createElement("span"); name.textContent = label;
+    const val = document.createElement("span"); val.className = "val";
+    val.textContent = fmt ? fmt(obj[key]) : obj[key];
+    lab.append(name, val);
+    const input = document.createElement("input");
+    input.type = "range"; input.min = min; input.max = max; input.step = stepv; input.value = obj[key];
+    input.addEventListener("input", () => {
+      obj[key] = parseFloat(input.value);
+      val.textContent = fmt ? fmt(obj[key]) : obj[key];
+      if (onchange) onchange(obj[key]);
+    });
+    wrap.append(lab, input);
+    return wrap;
+  }
+
+  function fieldSeg(label, obj, key, options, onchange) {
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const lab = document.createElement("label");
+    lab.innerHTML = `<span>${label}</span>`;
+    const seg = document.createElement("div");
+    seg.className = "seg";
+    options.forEach(o => {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = o;
+      b.setAttribute("aria-pressed", String(obj[key] === o));
+      b.addEventListener("click", () => {
+        obj[key] = o;
+        [...seg.children].forEach(c => c.setAttribute("aria-pressed", String(c.textContent === o)));
+        if (onchange) onchange(o);
+      });
+      seg.appendChild(b);
+    });
+    wrap.append(lab, seg);
+    return wrap;
+  }
+
+  function fieldToggle(label, obj, key, onchange) {
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const lab = document.createElement("label");
+    lab.className = "toggle";
+    const span = document.createElement("span"); span.textContent = label;
+    const input = document.createElement("input");
+    input.type = "checkbox"; input.checked = obj[key];
+    input.addEventListener("change", () => { obj[key] = input.checked; if (onchange) onchange(input.checked); });
+    lab.append(span, input);
+    wrap.append(lab);
+    return wrap;
+  }
+
+  function buildModuleFields(mod) {
+    moduleHeading.textContent = mod.name;
+    moduleFields.innerHTML = "";
+    if (!mod.params) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "No parameters.";
+      moduleFields.appendChild(e);
+      return;
+    }
+    const L = layerFor(mod);
+    for (const key in mod.params) {
+      const d = mod.params[key];
+      if (d.type === "range") {
+        moduleFields.appendChild(fieldRange(d.label, L.frame.p, key, d.min, d.max, d.step,
+          v => (d.step < 1 ? v.toFixed(2) : String(v)),
+          v => { mod.params[key].value = v; }));
+      } else if (d.type === "seg") {
+        moduleFields.appendChild(fieldSeg(d.label, L.frame.p, key, d.options,
+          v => { mod.params[key].value = v; }));
+      }
+    }
+  }
+
+  function buildGlobalFields() {
+    const cf = document.getElementById("color-fields");
+    cf.appendChild(fieldSeg("Mode", Palette, "mode", ["Drift", "Manual", "Audio"], () => {
+      Palette._base = Palette.hue;
+      Palette._audioHue = Palette.hue;
+    }));
+    cf.appendChild(fieldRange("Hue", Palette, "hue", 0, 359, 1, v => Math.round(v) + "\u00b0", () => {
+      Palette.mode = "Manual";
+      [...cf.querySelectorAll(".seg button")].forEach(b => b.setAttribute("aria-pressed", String(b.textContent === "Manual")));
+    }));
+    cf.appendChild(fieldRange("Drift rate", Palette, "driftRate", 0, 4, 0.1, v => v.toFixed(1) + "\u00d7"));
+    cf.appendChild(fieldRange("Spread", Palette, "spread", 0, 180, 5, v => Math.round(v) + "\u00b0"));
+    cf.appendChild(fieldRange("Saturation", Palette, "sat", 0, 1.4, 0.05, v => Math.round(v * 100) + "%"));
+
+    const df = document.getElementById("director-fields");
+    df.appendChild(fieldToggle("Auto-cycle modules", Director, "auto", () => Director.reset()));
+    df.appendChild(fieldRange("Dwell", Director, "dwell", 5, 300, 5, v => v + "s"));
+    df.appendChild(fieldRange("Crossfade", Director, "fade", 0.2, 8, 0.2, v => v.toFixed(1) + "s"));
+  }
+
+  /* ---- audio ---- */
+
+  async function toggleAudio() {
+    if (Audio.live) { Audio.disconnect(); onAudioEnded(); return; }
+    setStatus("Connecting\u2026");
+    try {
+      await Audio.connect();
+      connectBtn.textContent = "Disconnect";
+      refreshStatus();
+    } catch (e) {
+      setStatus("Audio blocked \u2014 allow capture, retry", "error");
+    }
+  }
+
+  function onAudioEnded() {
+    connectBtn.textContent = "Connect audio";
+    refreshStatus();
+  }
+
+  /* ---- init ---- */
+
+  function init() {
+    Modules.forEach((m, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = `${i + 1} ${m.name}`;
+      b.dataset.id = m.id;
+      b.setAttribute("aria-pressed", "false");
+      b.addEventListener("click", () => activate(m.id));
+      modulesEl.appendChild(b);
+    });
+
+    connectBtn.addEventListener("click", toggleAudio);
+    gearBtn.addEventListener("click", () => panelEl.classList.toggle("hidden"));
+    window.addEventListener("resize", resize);
+
+    window.addEventListener("keydown", e => {
+      if (e.target.tagName === "INPUT") return;
+      const k = e.key.toLowerCase();
+      if (e.key >= "1" && e.key <= String(Math.min(9, Modules.length))) activate(Modules[+e.key - 1].id);
+      if (k === "s") panelEl.classList.toggle("hidden");
+      if (k === "h") { barEl.classList.toggle("hidden"); panelEl.classList.add("hidden"); }
+      if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+    });
+
+    buildGlobalFields();
+    resize();
+
+    const q = new URLSearchParams(location.search);
+    if (q.get("chrome") === "0") { barEl.classList.add("hidden"); panelEl.classList.add("hidden"); }
+    if (q.get("hue")) { Palette.hue = +q.get("hue"); Palette.mode = "Manual"; }
+    if (q.get("cycle") === "1") Director.auto = true;
+
+    activate(q.get("module") || Modules[0].id, true);
+    requestAnimationFrame(now => { last = now; loop(now); });
+  }
+
+  return {
+    init, activate, onAudioEnded,
+    get activeId() { return state.activeId; },
+    get transitioning() { return state.transitioning; }
+  };
+})();
+
+Host.init();
+</script>
+</body>
+</html>
