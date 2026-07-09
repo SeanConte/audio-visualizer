@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Visualizer 0.6</title>
+<title>Visualizer 0.10</title>
 <style>
   :root {
     --ink: #e2efec;
@@ -48,6 +48,7 @@
   #status { margin-left: auto; }
   #status.live { color: #46e8c8; }
   #status.error { color: #ff4d9d; }
+  .ver { font-size: 9px; letter-spacing: 0.12em; color: rgba(92,125,128,0.42); }
 
   #settings {
     top: 0; right: 0; bottom: 0; width: 292px;
@@ -98,6 +99,7 @@
   <button id="gear" type="button">Settings</button>
   <span class="hint">1&ndash;6 modules &middot; S settings &middot; H chrome &middot; F fullscreen</span>
   <span id="status">No audio source</span>
+  <span class="ver">v0.10</span>
 </div>
 
 <div id="settings" class="panel hidden">
@@ -448,9 +450,11 @@ register({
     speed:    { label: "Speed",      type: "range", min: 0.05, max: 2.5, step: 0.05, value: 0.5 },
     gain:     { label: "Relief",     type: "range", min: 0.2,  max: 3,   step: 0.1,  value: 1.7 },
     river:    { label: "Water",      type: "seg",   options: ["On", "Off"], value: "On" },
-    riverW:   { label: "Bed width",  type: "range", min: 0.04, max: 0.45, step: 0.01, value: 0.20 },
+    riverW:   { label: "Bed width",  type: "range", min: 0.04, max: 0.55, step: 0.01, value: 0.34 },
     level:    { label: "Water level",type: "range", min: 0.05, max: 1.10, step: 0.01, value: 0.62 },
     waves:    { label: "Waves",      type: "range", min: 0,    max: 2.5, step: 0.05, value: 1 },
+    shatter:  { label: "Shatter",    type: "range", min: 0,    max: 1.5, step: 0.05, value: 1 },
+    rim:      { label: "Brink",      type: "seg",   options: ["On", "Off"], value: "On" },
     corridor: { label: "Bank margin",type: "range", min: 0,    max: 0.5, step: 0.02, value: 0.04 },
     horizon:  { label: "Horizon",    type: "range", min: 0.28, max: 0.62,step: 0.01, value: 0.44 },
     depth:    { label: "Draw depth", type: "range", min: 12,   max: 52,  step: 2,    value: 32 },
@@ -460,10 +464,15 @@ register({
     thrust:   { label: "Bass surge", type: "range", min: 0,    max: 2,   step: 0.1,  value: 1 }
   },
 
+  // --- constants ---
+  WC: 32,        // water columns
+  EDGE: 9,       // rows over which shards resolve into surface
+  CHANNEL: 0.40, // depth of the carved bed
+
   init(f) {
-    this.rows = [];
     this.offset = 0;
-    this.travel = 0;   // world distance flown; wave field is sampled against it
+    this.travel = 0;   // world distance flown; the wave field is sampled against it
+    this.w3 = new Float64Array(3);
     this.stars = Array.from({ length: 120 }, () => ({
       x: Math.random(), y: Math.pow(Math.random(), 1.6), r: 0.4 + Math.random() * 0.9,
       a: 0.12 + Math.random() * 0.4
@@ -476,12 +485,32 @@ register({
     this.C = Math.round(f.p.cols);
     this.rows = Array.from({ length: this.R }, () => new Float32Array(this.C + 1));
     this.offset = 0;
+
+    // Everything below is allocated once, then reused every frame.
+    const VW = this.WC + 1, N = this.R * VW;
+    this.gx = new Float64Array(N);
+    this.gy = new Float64Array(N);
+    this.gyw = new Float64Array(N);
+    this.glam = new Float64Array(N);
+    this.gspec = new Float64Array(N);
+
+    this.zs = new Float64Array(this.R);
+    this.rawL = new Float64Array(this.R);
+    this.rawR = new Float64Array(this.R);
+    this.shoreL = new Float64Array(this.R);
+    this.shoreR = new Float64Array(this.R);
+    this.tmp = new Float64Array(this.R);
+
+    this.txs = new Float64Array(this.C + 1);
+    this.tys = new Float64Array(this.C + 1);
+    this.tlam = new Float64Array(this.C + 1);
+    this.wet = new Uint8Array(this.C + 1);
   },
 
   resize() {},
 
   // Columns run symmetrically outward from centre: the terrain is
-  // x-mirrored by construction, low frequencies near the corridor.
+  // x-mirrored by construction, low frequencies near the channel.
   sampleRow(audio, out) {
     const half = this.C / 2;
     for (let c = 0; c <= this.C; c++) {
@@ -491,10 +520,31 @@ register({
     }
   },
 
+  // Integer hash. The old one called Math.sin 576 times a frame.
+  hash(a, b) {
+    let x = (a * 374761393 + b * 668265263) | 0;
+    x = Math.imul(x ^ (x >>> 13), 1274126177);
+    return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+  },
+
+  // Height and BOTH derivatives from one set of sin/cos, into a scratch triple.
+  waveSample(A, xw, zw, out) {
+    const p1 = 2.10 * xw + 1.10 * zw;
+    const p2 = -1.40 * xw + 2.20 * zw + 1.3;
+    const p3 = 4.30 * xw + 3.40 * zw + 0.7;
+    const p4 = 7.50 * xw + 5.90 * zw + 2.1;
+    const s1 = Math.sin(p1), s2 = Math.sin(p2), s3 = Math.sin(p3), s4 = Math.sin(p4);
+    const c1 = Math.cos(p1), c2 = Math.cos(p2), c3 = Math.cos(p3), c4 = Math.cos(p4);
+    out[0] = A * (s1 * 0.50 + s2 * 0.30 + s3 * 0.14 + s4 * 0.06);
+    out[1] = A * (2.10 * c1 * 0.50 + -1.40 * c2 * 0.30 + 4.30 * c3 * 0.14 + 7.50 * c4 * 0.06);
+    out[2] = A * (1.10 * c1 * 0.50 + 2.20 * c2 * 0.30 + 3.40 * c3 * 0.14 + 5.90 * c4 * 0.06);
+  },
+
   render(f) {
     const { ctx, w, h, audio, p } = f;
     if (this.R !== Math.round(p.depth) || this.C !== Math.round(p.cols)) this.build(f);
 
+    const WC = this.WC, VW = WC + 1, EDGE = this.EDGE, CHANNEL = this.CHANNEL;
     const zNear = 1.05, rowGap = 0.42;
     const zFar = zNear + this.R * rowGap;
     const F = h * 0.92;
@@ -504,10 +554,10 @@ register({
 
     const v = (p.speed + audio.bass * 1.1 * p.thrust) * (f.dt / 1000) * 1.6;
     this.offset += v;
+    this.travel += v;
     while (this.offset >= rowGap) {
       this.offset -= rowGap;
-      this.rows.shift();
-      const row = new Float32Array(this.C + 1);
+      const row = this.rows.shift();   // reuse the buffer rather than allocating
       this.sampleRow(audio, row);
       this.rows.push(row);
     }
@@ -515,7 +565,7 @@ register({
     /* --- sky --- */
     const sky = ctx.createLinearGradient(0, 0, 0, horizon);
     sky.addColorStop(0, f.ground(1));
-    sky.addColorStop(1, f.mix(0.55, 60, 8, 1));
+    sky.addColorStop(1, f.mix(0.55, 55, 5, 1));
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, w, horizon);
     ctx.fillStyle = f.ground(1);
@@ -558,42 +608,45 @@ register({
       ctx.restore();
     }
 
-    // Horizon glow, brighter under the planet.
-    const glow = ctx.createLinearGradient(0, horizon - 24, 0, horizon + 3);
-    glow.addColorStop(0, f.mix(0.75, 90, 55, 0));
-    glow.addColorStop(1, f.mix(0.75, 90, 55, 0.26));
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, horizon - 24, w, 27);
+    // Horizon glow. Radial and centred under the planet — a full-width band
+    // reads as a rectangle drawn across the frame, not as atmosphere.
+    if (lit) {
+      const gr = Math.min(w, h) * 0.62;
+      const gl = ctx.createRadialGradient(pcx, horizon, 0, pcx, horizon, gr);
+      gl.addColorStop(0, f.mix(0.80, 90, 55, 0.34));
+      gl.addColorStop(0.45, f.mix(0.80, 90, 55, 0.10));
+      gl.addColorStop(1, f.mix(0.80, 90, 55, 0));
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, horizon - 34, w, 38);
+      ctx.clip();
+      ctx.fillStyle = gl;
+      ctx.fillRect(pcx - gr, horizon - gr, gr * 2, gr * 2);
+      ctx.restore();
+    }
 
     /* --- geometry --- */
-    const project = (xw, hgt, z) => {
-      const pz = F / z;
-      return [w / 2 + xw * pz, horizon + (camY - hgt) * pz];
-    };
-
     const river = p.river === "On";
-    const rw = river ? p.riverW : 0;   // bed half-width, normalized lateral units
-    const CHANNEL = 0.40;              // depth of the carved bed
+    const rw = river ? p.riverW : 0;
     const waterY = river ? -CHANNEL * (1 - p.level) : -99;
 
     const halfC = this.C / 2;
     const dOf = c => Math.abs(c - halfC) / halfC;
+    const xwOf = c => (c / this.C - 0.5) * 2 * worldHalf;
+    const dxw = (2 * worldHalf) / this.C;
 
-    // Terrain exists everywhere. The bed is carved through it. Where the
-    // land falls below the water plane, there is water — that is the only
-    // rule, and it's what makes the shoreline irregular for free.
+    // Terrain exists everywhere. The bed is carved through it. Where the land
+    // falls below the water plane, there is water — that is the only rule.
     const heightAt = (i, c) => {
       const d = dOf(c);
-      const m = 0.28 + 0.72 * clamp((d - p.corridor) / 0.34, 0, 1);
+      const m = 0.10 + 0.90 * clamp((d - p.corridor) / 0.34, 0, 1);
       const relief = this.rows[i][c] * p.gain * 1.5 * m * m;
       if (!river) return relief;
       const t = clamp(d / Math.max(rw, 1e-4), 0, 1);
       return relief - CHANNEL * (1 - t * t);
     };
 
-    const dxw = (2 * worldHalf) / this.C;
-    const xwOf = c => (c / this.C - 0.5) * 2 * worldHalf;
-    // Light direction. Low, lateral, and slightly ahead of the camera.
+    // Light direction. Low, lateral, slightly ahead of the camera.
     const Lx = lit ? (onLeft ? -0.90 : 0.90) : 0;
     const Ly = lit ? 0.40 : 1;
     const Lz = lit ? -0.18 : 0;
@@ -601,31 +654,43 @@ register({
     const zOf = i => zNear + i * rowGap - this.offset;
     const fade = z => Math.max(0, 1 - (z - zNear) / (zFar - zNear));
 
-    this.travel += v;
+    const zs = this.zs;
+    for (let i = 0; i < this.R; i++) zs[i] = zOf(i);
 
-    /* --- water: level intersects terrain, waves live in world space --- */
+    /* ============================================================
+       Batched painter. One fill+stroke per COLOUR, not per polygon.
+       Colour is quantised to 16 hues x 32 lightnesses; in practice a
+       few dozen buckets are live per frame.
+       ============================================================ */
+    const groups = new Map();
+    const bucket = (t, L) => (clamp(Math.round(t * 15), 0, 15) << 5) | clamp(Math.round(L / 3), 0, 31);
+    const pathFor = key => {
+      let path = groups.get(key);
+      if (!path) { path = new Path2D(); groups.set(key, path); }
+      return path;
+    };
+    const flush = alpha => {
+      for (const [key, path] of groups) {
+        const t = (key >> 5) / 15;
+        const L = (key & 31) * 3;
+        const col = f.mix(t, 84, L, alpha);
+        ctx.fillStyle = col;
+        ctx.fill(path);
+        ctx.strokeStyle = col;   // closes hairline seams between neighbours
+        ctx.lineWidth = 1;
+        ctx.stroke(path);
+      }
+      groups.clear();
+    };
+
+    /* --- water --- */
     if (river) {
-      const A = (0.008 + audio.mid * 0.055) * p.waves;
-      const WC = 22;
+      const A = (0.020 + audio.mid * 0.105) * p.waves;
+      const w3 = this.w3;
 
-      const waveAt = (xw, zw) => A * (
-        Math.sin(1.70 * xw + 0.90 * zw) * 0.55 +
-        Math.sin(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
-        Math.sin(2.90 * xw + 2.40 * zw + 0.7) * 0.15
-      );
-      const waveDx = (xw, zw) => A * (
-        1.70 * Math.cos(1.70 * xw + 0.90 * zw) * 0.55 +
-        -1.10 * Math.cos(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
-        2.90 * Math.cos(2.90 * xw + 2.40 * zw + 0.7) * 0.15
-      );
-      const waveDz = (xw, zw) => A * (
-        0.90 * Math.cos(1.70 * xw + 0.90 * zw) * 0.55 +
-        1.60 * Math.cos(-1.10 * xw + 1.60 * zw + 1.3) * 0.30 +
-        2.40 * Math.cos(2.90 * xw + 2.40 * zw + 0.7) * 0.15
-      );
-
-      // Walk outward from the centreline until the land breaks the surface,
-      // then interpolate the exact crossing. Returns a signed world x.
+      // Shoreline: walk outward from the centreline until land breaks the
+      // surface, interpolate the crossing, then smooth across rows — the raw
+      // crossing quantises to about a column per row, and reads as a staircase.
       const shore = (i, sign) => {
         let prevH = heightAt(i, halfC);
         for (let k = 1; k <= halfC; k++) {
@@ -637,138 +702,193 @@ register({
           }
           prevH = hh;
         }
-        return sign * worldHalf;
+        return sign * worldHalf * 0.92;
       };
 
-      const shoreL = [], shoreR = [], zs = [];
+      const rawL = this.rawL, rawR = this.rawR, tmp = this.tmp;
       for (let i = 0; i < this.R; i++) {
-        const z = zOf(i);
-        zs.push(z);
-        if (z <= 0.35) { shoreL.push(0); shoreR.push(0); continue; }
-        shoreL.push(shore(i, -1));
-        shoreR.push(shore(i, 1));
+        if (zs[i] <= 0.35) { rawL[i] = 0; rawR[i] = 0; continue; }
+        rawL[i] = shore(i, -1);
+        rawR[i] = shore(i, 1);
       }
 
-      const shade = (xw, z) => {
-        const zw = z + this.travel;
-        const nx = -waveDx(xw, zw), nz = -waveDz(xw, zw);
-        const nl = Math.hypot(nx, 1, nz);
-        const lam = Math.max(0, (nx * Lx + 1 * Ly + nz * Lz) / (nl * Llen));
-        return [lam, Math.pow(lam, 24)];
+      const smoothInto = (src, dst) => {
+        dst[0] = src[0];
+        dst[this.R - 1] = src[this.R - 1];
+        for (let i = 1; i < this.R - 1; i++) dst[i] = (src[i - 1] + 2 * src[i] + src[i + 1]) * 0.25;
       };
+      const shoreL = this.shoreL, shoreR = this.shoreR;
+      smoothInto(rawL, tmp); smoothInto(tmp, shoreL);
+      smoothInto(rawR, tmp); smoothInto(tmp, shoreR);
 
-      // Surface mesh: one quad strip per pair of rows.
-      for (let i = this.R - 1; i >= 1; i--) {
-        const zF = zs[i], zN = zs[i - 1];
-        if (zN <= 0.4) continue;
-        const aF = fade(zF);
+      // Vertex grid: every corner evaluated exactly once. Previously each was
+      // recomputed by up to four quads, and again for its derivatives.
+      const gx = this.gx, gy = this.gy, gyw = this.gyw, glam = this.glam, gspec = this.gspec;
+      for (let i = 0; i < this.R; i++) {
+        const z = zs[i];
+        if (z <= 0.35) continue;
+        const pz = F / z;
+        const zw = z + this.travel;
+        const l = shoreL[i], r = shoreR[i];
+        for (let s = 0; s < VW; s++) {
+          const xw = l + (r - l) * (s / WC);
+          this.waveSample(A, xw, zw, w3);
+          const y = waterY + w3[0];
+          const vi = i * VW + s;
+          gyw[vi] = y;
+          gx[vi] = w / 2 + xw * pz;
+          gy[vi] = horizon + (camY - y) * pz;
 
-        for (let s = 0; s < WC; s++) {
-          const u0 = s / WC, u1 = (s + 1) / WC;
-          const xF0 = shoreL[i] + (shoreR[i] - shoreL[i]) * u0;
-          const xF1 = shoreL[i] + (shoreR[i] - shoreL[i]) * u1;
-          const xN0 = shoreL[i - 1] + (shoreR[i - 1] - shoreL[i - 1]) * u0;
-          const xN1 = shoreL[i - 1] + (shoreR[i - 1] - shoreL[i - 1]) * u1;
-
-          const yF0 = waterY + waveAt(xF0, zF + this.travel);
-          const yF1 = waterY + waveAt(xF1, zF + this.travel);
-          const yN0 = waterY + waveAt(xN0, zN + this.travel);
-          const yN1 = waterY + waveAt(xN1, zN + this.travel);
-
-          const [lam, spec] = shade((xF0 + xN1) / 2, (zF + zN) / 2);
-
-          const [ax, ay] = project(xF0, yF0, zF);
-          const [bx, by] = project(xF1, yF1, zF);
-          const [cx2, cy2] = project(xN1, yN1, zN);
-          const [dx2, dy2] = project(xN0, yN0, zN);
-
-          const depth = 1 - aF;                      // 0 near camera, 1 at the far edge
-          const t = 0.40 + lam * 0.52;
-          const L = Math.min(94, 5 + depth * 15 + lam * 20 + spec * 46);
-          const col = f.mix(t, 84, L, 0.97);
-
-          ctx.beginPath();
-          ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.lineTo(cx2, cy2); ctx.lineTo(dx2, dy2);
-          ctx.closePath();
-          ctx.fillStyle = col;
-          ctx.fill();
-          ctx.strokeStyle = col;   // hides seams between quads
-          ctx.lineWidth = 1;
-          ctx.stroke();
+          const nx = -w3[1], nz = -w3[2];
+          const nl = Math.hypot(nx, 1, nz);
+          const lam = Math.max(0, (nx * Lx + Ly + nz * Lz) / (nl * Llen));
+          glam[vi] = lam;
+          // pow(lam,12) and pow(lam,40) by repeated squaring.
+          const l2 = lam * lam, l4 = l2 * l2, l8 = l4 * l4;
+          const l12 = l8 * l4;
+          const l40 = l8 * l8 * l8 * l8 * l8;
+          gspec[vi] = l12 * 0.8 + l40 * 0.9;
         }
       }
 
-      // The far edge: water meeting the head of the valley.
-      const iF = this.R - 1, zF = zs[iF];
-      ctx.beginPath();
-      for (let s = 0; s <= WC; s++) {
-        const u = s / WC;
-        const xw = shoreL[iF] + (shoreR[iF] - shoreL[iF]) * u;
-        const [x, y] = project(xw, waterY + waveAt(xw, zF + this.travel), zF);
-        s ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-      }
-      ctx.strokeStyle = f.mix(1, 92, 70, 0.9);
-      ctx.lineWidth = 1.6;
-      ctx.shadowBlur = 14;
-      ctx.shadowColor = f.mix(1, 92, 66, 0.7);
-      ctx.stroke();
-      ctx.shadowBlur = 0;
+      // Surface mesh, far to near. Near the far edge the quads break into
+      // independent triangles — shades scatter, seams open — and reconverge
+      // into a coherent surface as they travel toward you.
+      for (let i = this.R - 1; i >= 1; i--) {
+        if (zs[i - 1] <= 0.4 || zs[i] <= 0.35) continue;
+        const depth = 1 - fade(zs[i]);
+        const edgeK = clamp((i - (this.R - 1 - EDGE)) / EDGE, 0, 1) * p.shatter;
+        const key = Math.floor((zs[i] + this.travel) * 2.6);   // world-anchored: shards don't crawl
 
-      // Shorelines: where the found waterline runs along the banks.
+        for (let s = 0; s < WC; s++) {
+          const v0 = i * VW + s, v1 = v0 + 1;
+          const v3 = (i - 1) * VW + s, v2 = v3 + 1;
+
+          const lam = glam[v0], spec = gspec[v0];
+          const crest = A > 1e-6 ? clamp((gyw[v0] - waterY) / A, -1, 1) : 0;
+          const foam = Math.max(0, crest - 0.45) * 1.8;
+          const t = 0.36 + lam * 0.50 + foam * 0.12;
+          const L = Math.min(95, 9 + depth * 12 + lam * 30 + spec * 52 + foam * 14);
+
+          if (edgeK <= 0.002) {
+            const path = pathFor(bucket(t, L));
+            path.moveTo(gx[v0], gy[v0]);
+            path.lineTo(gx[v1], gy[v1]);
+            path.lineTo(gx[v2], gy[v2]);
+            path.lineTo(gx[v3], gy[v3]);
+            path.closePath();
+            continue;
+          }
+
+          for (let q = 0; q < 2; q++) {
+            const r = this.hash(s * 7 + q * 3, key);
+            const tt = clamp(t + (r - 0.5) * 0.30 * edgeK, 0, 1);
+            const LL = clamp(L + (r - 0.5) * 26 * edgeK, 4, 96);
+            const k = 1 - 0.13 * edgeK * r;
+
+            const a0 = v0, a1 = q ? v2 : v1, a2 = q ? v3 : v2;
+            const mx = (gx[a0] + gx[a1] + gx[a2]) / 3;
+            const my = (gy[a0] + gy[a1] + gy[a2]) / 3;
+
+            const path = pathFor(bucket(tt, LL));
+            path.moveTo(mx + (gx[a0] - mx) * k, my + (gy[a0] - my) * k);
+            path.lineTo(mx + (gx[a1] - mx) * k, my + (gy[a1] - my) * k);
+            path.lineTo(mx + (gx[a2] - mx) * k, my + (gy[a2] - my) * k);
+            path.closePath();
+          }
+        }
+      }
+      flush(0.97);
+
+      /* --- the brink --- */
+      const iF = this.R - 1, zEdge = zs[iF];
+      if (p.rim === "On" && zEdge > 0.5) {
+        const key0 = Math.floor((zEdge + this.travel) * 2.6);
+        const jagMax = Math.min(A * 2.6 * p.shatter, CHANNEL * 0.22);
+        const pz = F / zEdge;
+        const l = shoreL[iF], r = shoreR[iF];
+
+        ctx.beginPath();
+        for (let s = 0; s <= WC; s++) {
+          const xw = l + (r - l) * (s / WC);
+          this.waveSample(A, xw, zEdge + this.travel, w3);
+          const jag = (this.hash(s * 2, key0) - 0.5) * 2 * jagMax;
+          const y = waterY + w3[0] + jag;
+          const px = w / 2 + xw * pz, py = horizon + (camY - y) * pz;
+          s ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+        }
+        ctx.strokeStyle = f.mix(1, 92, 70, 0.85);
+        ctx.lineWidth = 1.4;
+        ctx.shadowBlur = 10 + audio.bass * 10;
+        ctx.shadowColor = f.mix(1, 92, 66, 0.55);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      }
+
+      // Shorelines: the found waterline running along the banks.
       for (const side of [shoreL, shoreR]) {
         ctx.beginPath();
         let started = false;
         for (let i = this.R - 1; i >= 0; i--) {
-          if (zs[i] <= 0.4) continue;
-          const [x, y] = project(side[i], waterY + waveAt(side[i], zs[i] + this.travel), zs[i]);
-          started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
+          const z = zs[i];
+          if (z <= 0.4) continue;
+          const pz = F / z;
+          this.waveSample(A, side[i], z + this.travel, w3);
+          const px = w / 2 + side[i] * pz;
+          const py = horizon + (camY - (waterY + w3[0])) * pz;
+          started ? ctx.lineTo(px, py) : (ctx.moveTo(px, py), started = true);
         }
-        ctx.strokeStyle = f.mix(0.9, 88, 68, 0.42);
+        ctx.strokeStyle = f.mix(0.9, 88, 68, 0.32);
         ctx.lineWidth = 1.2;
         ctx.stroke();
       }
     }
 
-    /* --- grid, lit from the planet, stopping at the waterline --- */
-    const BUCKETS = 8;
+    /* --- grid, lit from the planet, stopping at the waterline ---
+       Depth fade is banded into 6 steps, so 32 rows x 8 lighting buckets
+       collapse from 256 strokes to at most 48.                        */
+    const BUCKETS = 8, BANDS = 6;
+    const xs = this.txs, ys = this.tys, lam = this.tlam, wet = this.wet;
+    const gridPaths = new Map();
 
     for (let i = this.R - 1; i >= 0; i--) {
-      const z = zOf(i);
+      const z = zs[i];
       if (z <= 0.35) continue;
       const a = fade(z);
-
-      const xs = new Float64Array(this.C + 1);
-      const ys = new Float64Array(this.C + 1);
-      const lam = new Float64Array(this.C + 1);
-      const wet = new Uint8Array(this.C + 1);
+      const band = Math.min(BANDS - 1, Math.floor(a * BANDS));
+      const pz = F / z;
 
       for (let c = 0; c <= this.C; c++) {
         const hgt = heightAt(i, c);
         wet[c] = river && hgt < waterY ? 1 : 0;
-        const [x, y] = project(xwOf(c), hgt, z);
-        xs[c] = x; ys[c] = y;
+        xs[c] = w / 2 + xwOf(c) * pz;
+        ys[c] = horizon + (camY - hgt) * pz;
 
         const hL = heightAt(i, Math.max(0, c - 1));
         const hR = heightAt(i, Math.min(this.C, c + 1));
         const dh = (hR - hL) / (2 * dxw);
-        // Normal ∝ (-dh, 1) in the lateral/up plane; dot with L, normalized.
+        // Normal ∝ (-dh, 1) in the lateral/up plane; dot with L, normalised.
         lam[c] = clamp((-dh * Lx + Ly) / (Math.sqrt(dh * dh + 1) * Llen), 0, 1);
       }
 
-      const paths = Array.from({ length: BUCKETS }, () => new Path2D());
       for (let c = 0; c < this.C; c++) {
         if (wet[c] && wet[c + 1]) continue;
-        const b = clamp(Math.floor(((lam[c] + lam[c + 1]) / 2) * BUCKETS), 0, BUCKETS - 1);
-        paths[b].moveTo(xs[c], ys[c]);
-        paths[b].lineTo(xs[c + 1], ys[c + 1]);
+        const b = clamp(Math.floor(((lam[c] + lam[c + 1]) * 0.5) * BUCKETS), 0, BUCKETS - 1);
+        const key = band * BUCKETS + b;
+        let path = gridPaths.get(key);
+        if (!path) { path = new Path2D(); gridPaths.set(key, path); }
+        path.moveTo(xs[c], ys[c]);
+        path.lineTo(xs[c + 1], ys[c + 1]);
       }
+    }
 
-      ctx.lineWidth = 1;
-      for (let b = 0; b < BUCKETS; b++) {
-        const t = b / (BUCKETS - 1);
-        ctx.strokeStyle = f.mix(t, 84, 24 + a * 22 + t * 30, 0.10 + a * 0.55 + t * a * 0.35);
-        ctx.stroke(paths[b]);
-      }
+    ctx.lineWidth = 1;
+    for (const [key, path] of gridPaths) {
+      const band = Math.floor(key / BUCKETS), b = key % BUCKETS;
+      const a = (band + 0.5) / BANDS;
+      const t = b / (BUCKETS - 1);
+      ctx.strokeStyle = f.mix(t, 84, 24 + a * 22 + t * 30, 0.10 + a * 0.55 + t * a * 0.35);
+      ctx.stroke(path);
     }
 
     // Longitude lines: quiet, but they carry the vanishing point.
@@ -776,15 +896,15 @@ register({
       ctx.beginPath();
       let started = false;
       for (let i = this.R - 1; i >= 0; i--) {
-        const z = zOf(i);
+        const z = zs[i];
         if (z <= 0.35) continue;
         const hgt = heightAt(i, c);
         if (river && hgt < waterY) { started = false; continue; }   // submerged: break the run
-        const [x, y] = project(xwOf(c), hgt, z);
-        started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
+        const pz = F / z;
+        const px = w / 2 + xwOf(c) * pz, py = horizon + (camY - hgt) * pz;
+        started ? ctx.lineTo(px, py) : (ctx.moveTo(px, py), started = true);
       }
       ctx.strokeStyle = f.mix(0.30, 74, 38, 0.16);
-      ctx.lineWidth = 1;
       ctx.stroke();
     }
   },
@@ -801,7 +921,8 @@ register({
   params: {
     scroll: { label: "Scroll",    type: "range", min: 0.5, max: 6, step: 0.5, value: 2 },
     gain:   { label: "Gain",      type: "range", min: 0.5, max: 3, step: 0.1, value: 1.3 },
-    dir:    { label: "Direction", type: "seg", options: ["Down", "Up", "Center"], value: "Center" }
+    dir:    { label: "Direction", type: "seg", options: ["Down", "Up", "Center"], value: "Center" },
+    mirror: { label: "X-mirror",  type: "seg", options: ["On", "Off"], value: "Off" }
   },
 
   init(f) {
@@ -815,12 +936,24 @@ register({
   paintRow(f, y, step) {
     const { ctx, w, audio, p } = f;
     const N = 320;
+    // Above roughly 13 kHz there is almost never content — mapping all the
+    // way to Nyquist just reserves the right edge for silence.
+    const TOP = audio.bins * 0.58;
+    const mirror = p.mirror === "On";
+    const span = mirror ? w / 2 : w;
+    const bw = span / N + 1;
+
     for (let i = 0; i < N; i++) {
-      const bin = Math.floor(Math.pow(i / N, 1.9) * (audio.bins - 1));
+      const bin = Math.floor(Math.pow(i / N, 1.9) * TOP);
       const v = Math.min(1, (audio.freq[bin] / 255) * p.gain);
       if (v < 0.02) continue;
       ctx.fillStyle = f.mix(v, 86, 10 + v * 60, Math.min(1, 0.12 + v));
-      ctx.fillRect((i / N) * w, y, w / N + 1, step + 1);
+      if (mirror) {
+        ctx.fillRect(w / 2 + (i / N) * span, y, bw, step + 1);
+        ctx.fillRect(w / 2 - (i / N) * span - bw, y, bw, step + 1);
+      } else {
+        ctx.fillRect((i / N) * span, y, bw, step + 1);
+      }
     }
   },
 
@@ -842,7 +975,10 @@ register({
     if (p.dir === "Down") ctx.drawImage(this.scratch, 0, 0, sw, sh, 0, step, w, h);
     else if (p.dir === "Up") ctx.drawImage(this.scratch, 0, 0, sw, sh, 0, -step, w, h);
     else {
+      // "copy" clears the ENTIRE canvas, not just the destination rect — so
+      // only the first blit may use it. The second must composite normally.
       ctx.drawImage(this.scratch, 0, 0, sw, sh / 2, 0, -step, w, h / 2);
+      ctx.globalCompositeOperation = "source-over";
       ctx.drawImage(this.scratch, 0, sh / 2, sw, sh / 2, 0, h / 2 + step, w, h / 2);
     }
     ctx.restore();
