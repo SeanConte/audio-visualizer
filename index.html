@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Visualizer 0.10</title>
+<title>Visualizer 0.11</title>
 <style>
   :root {
     --ink: #e2efec;
@@ -99,7 +99,7 @@
   <button id="gear" type="button">Settings</button>
   <span class="hint">1&ndash;6 modules &middot; S settings &middot; H chrome &middot; F fullscreen</span>
   <span id="status">No audio source</span>
-  <span class="ver">v0.10</span>
+  <span class="ver">v0.11</span>
 </div>
 
 <div id="settings" class="panel hidden">
@@ -608,20 +608,25 @@ register({
       ctx.restore();
     }
 
-    // Horizon glow. Radial and centred under the planet — a full-width band
-    // reads as a rectangle drawn across the frame, not as atmosphere.
+    // Horizon glow. Radial so it falls off laterally from the planet, and
+    // flattened in y so it fades upward — a clip rect just moves the hard
+    // edge somewhere else.
     if (lit) {
       const gr = Math.min(w, h) * 0.62;
-      const gl = ctx.createRadialGradient(pcx, horizon, 0, pcx, horizon, gr);
-      gl.addColorStop(0, f.mix(0.80, 90, 55, 0.34));
-      gl.addColorStop(0.45, f.mix(0.80, 90, 55, 0.10));
-      gl.addColorStop(1, f.mix(0.80, 90, 55, 0));
       ctx.save();
       ctx.beginPath();
-      ctx.rect(0, horizon - 34, w, 38);
+      ctx.rect(0, 0, w, horizon + 4);
       ctx.clip();
+      ctx.translate(pcx, horizon);
+      ctx.scale(1, 0.17);
+      const gl = ctx.createRadialGradient(0, 0, 0, 0, 0, gr);
+      gl.addColorStop(0, f.mix(0.80, 90, 55, 0.40));
+      gl.addColorStop(0.35, f.mix(0.80, 90, 55, 0.15));
+      gl.addColorStop(1, f.mix(0.80, 90, 55, 0));
       ctx.fillStyle = gl;
-      ctx.fillRect(pcx - gr, horizon - gr, gr * 2, gr * 2);
+      ctx.beginPath();
+      ctx.arc(0, 0, gr, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
 
@@ -1000,11 +1005,13 @@ register({
   params: {
     delay: { label: "Phase delay", type: "range", min: 1,   max: 220,  step: 1,    value: 46 },
     gain:  { label: "Gain",        type: "range", min: 0.4, max: 3,    step: 0.1,  value: 1.2 },
+    spin:  { label: "Plane spin",  type: "range", min: 0,   max: 24,   step: 0.5,  value: 3 },
     trail: { label: "Trail",       type: "range", min: 0.5, max: 0.99, step: 0.01, value: 0.92 },
     glow:  { label: "Glow",        type: "range", min: 0,   max: 30,   step: 1,    value: 14 }
   },
 
-  init() {}, resize() {},
+  init() { this.angle = 0; },
+  resize() {},
 
   render(f) {
     const { ctx, w, h, audio, p } = f;
@@ -1015,6 +1022,16 @@ register({
     const r = Math.min(w, h) * 0.40 * p.gain;
     const d = Math.round(p.delay);
     const N = audio.bins - d - 1;
+
+    // The figure is built in exactly the coordinates it always was. The plane
+    // it sits on is what rotates — nothing here touches the sample math.
+    this.angle += (p.spin * Math.PI / 180) * (f.dt / 1000);
+    ctx.save();
+    if (p.spin > 0) {
+      ctx.translate(cx, cy);
+      ctx.rotate(this.angle);
+      ctx.translate(-cx, -cy);
+    }
 
     ctx.beginPath();
     for (let i = 0; i < N; i += 2) {
@@ -1030,6 +1047,7 @@ register({
     ctx.shadowColor = f.mix(heat, 90, 58, 0.55);
     ctx.stroke();
     ctx.shadowBlur = 0;
+    ctx.restore();
   },
 
   teardown() {}
